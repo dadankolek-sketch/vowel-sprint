@@ -295,3 +295,163 @@ test('16-bit path and byte path agree on odd-length buffers with LFs at even and
     }
   }
 });
+
+test('odd-length buffer with LFs at both even and odd offsets', () => {
+  // 13 bytes: LFs at 2 (even), 5 (odd) and 6 (even). Lines are
+  // "xy" (no vowel), "ab" (one), "" (no vowel), "cdefgh" (one); no LF at the end.
+  const bytes = Buffer.from('xy\nab\n\ncdefgh', 'latin1');
+  assert.strictEqual(bytes.length, 13);
+  assert.strictEqual(bytes.length % 2, 1);
+
+  const lfOffsets = [];
+  for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10) lfOffsets.push(i);
+  assert.deepStrictEqual(lfOffsets, [2, 5, 6]);
+  assert.ok(lfOffsets.some((o) => o % 2 === 0));
+  assert.ok(lfOffsets.some((o) => o % 2 === 1));
+
+  const want = reference(bytes);
+  assert.deepStrictEqual(want, [2, 2]);
+
+  // byteOffset 0 -> 16-bit pass A, odd length so the tail byte is added alone
+  const aligned = Buffer.alloc(bytes.length);
+  bytes.copy(aligned);
+  assert.strictEqual(aligned.byteOffset % 2, 0);
+  assert.deepStrictEqual(count(aligned), want);
+
+  // byteOffset 1 -> plain byte fallback for pass A, same answer
+  const base = Buffer.alloc(bytes.length + 1);
+  bytes.copy(base, 1, 0, bytes.length);
+  const unaligned = base.subarray(1, 1 + bytes.length);
+  assert.strictEqual(unaligned.byteOffset % 2, 1);
+  assert.deepStrictEqual(count(unaligned), want);
+
+  // same fixture with a final LF: that LF closes "cdefgh" and adds no line
+  const withLf = Buffer.from('xy\nab\n\ncdefgh\n', 'latin1');
+  assert.strictEqual(withLf.length % 2, 0);
+  assert.deepStrictEqual(count(withLf), reference(withLf));
+  assert.deepStrictEqual(count(withLf), [2, 2]);
+
+  // odd length, LF as the very last byte: no phantom line, tail scan is skipped
+  const lfLastOdd = Buffer.from('aeiy\nxxz\n', 'latin1');
+  assert.strictEqual(lfLastOdd.length % 2, 1);
+  assert.deepStrictEqual(count(lfLastOdd), reference(lfLastOdd));
+  assert.deepStrictEqual(count(lfLastOdd), [3, 1]);
+});
+
+test('even byteOffset into a larger ArrayBuffer with an odd length', () => {
+  // the view starts at an even offset (16-bit pass A is usable) but holds an odd
+  // number of bytes, so the last byte has no partner word and must be counted
+  // on its own. Every fixture below is odd length by construction.
+  const fixtures = ['abcae', 'xy\nzz', 'u', 'aei', 'prsnt', 'prsnt\nx', 'abcd\n', '\n\nx'];
+
+  for (const text of fixtures) {
+    const bytes = Buffer.from(text, 'latin1');
+    assert.strictEqual(bytes.length % 2, 1, 'fixture must be odd length: ' + JSON.stringify(text));
+
+    const base = Buffer.alloc(bytes.length + 2);
+    bytes.copy(base, 2, 0, bytes.length);
+    const view = base.subarray(2, 2 + bytes.length);
+
+    assert.strictEqual(view.byteOffset, 2);
+    assert.strictEqual(view.byteOffset % 2, 0, 'even byteOffset, 16-bit path');
+    assert.strictEqual(view.length, bytes.length);
+    assert.strictEqual(view.length % 2, 1);
+
+    const got = count(view);
+    assert.deepStrictEqual(got, reference(bytes), 'view disagrees on ' + JSON.stringify(text));
+
+    // shifting the same bytes by one byte forces the byte fallback: same answer
+    const shiftedBase = Buffer.alloc(bytes.length + 3);
+    bytes.copy(shiftedBase, 3, 0, bytes.length);
+    const shifted = shiftedBase.subarray(3, 3 + bytes.length);
+    assert.strictEqual(shifted.byteOffset % 2, 1);
+    assert.deepStrictEqual(count(shifted), got, 'paths disagree on ' + JSON.stringify(text));
+  }
+
+  // the trailing byte really is the odd one: 'abcae' holds a, a and e
+  assert.deepStrictEqual(count(Buffer.from('abcae')), [3, 0]);
+  // and a final byte that is a vowel still lands in pass A's tail add
+  const tailVowel = Buffer.alloc(7);
+  Buffer.from('xxxxa', 'latin1').copy(tailVowel, 2);
+  assert.strictEqual(tailVowel.subarray(2).length, 5);
+  assert.deepStrictEqual(count(tailVowel.subarray(2)), [1, 0]);
+});
+
+test('sparse 16-bit table build is identical to the dense double loop', () => {
+  const vowelBytes = [97, 101, 105, 111, 117, 65, 69, 73, 79, 85];
+
+  const VOWEL = new Uint8Array(256);
+  for (const v of vowelBytes) VOWEL[v] = 1;
+
+  // the original build: 65536 stores, entry = high vowel + low vowel
+  const dense = new Uint8Array(65536);
+  for (let hi = 0; hi < 256; hi++) {
+    for (let lo = 0; lo < 256; lo++) dense[(hi << 8) | lo] = VOWEL[hi] + VOWEL[lo];
+  }
+
+  // the sparse build: 10 row fills + 2560 increments
+  const sparse = new Uint8Array(65536);
+  for (const v of vowelBytes) sparse.fill(1, v << 8, (v + 1) << 8);
+  for (const v of vowelBytes) {
+    for (let hi = 0; hi < 256; hi++) sparse[(hi << 8) | v] += 1;
+  }
+
+  assert.deepStrictEqual(sparse, dense);
+
+  // the table main.ts actually uses must be the same one: a two-byte buffer at
+  // byteOffset 0 goes through the 16-bit path, so countText's vowel total is
+  // exactly VOWEL_PAIR[word] for every one of the 65536 pairs
+  const pair = Buffer.alloc(2);
+  for (let hi = 0; hi < 256; hi++) {
+    for (let lo = 0; lo < 256; lo++) {
+      pair[0] = hi;
+      pair[1] = lo;
+      const got = count(pair)[0];
+      const want = sparse[(hi << 8) | lo];
+      if (got !== want) {
+        assert.fail('pair ' + hi + ',' + lo + ': countText ' + got + ', table ' + want);
+      }
+    }
+  }
+});
+
+test('odd-offset Buffer still takes the byte fallback and counts correctly', () => {
+  // Buffer.allocUnsafeSlow is unpooled, so its byteOffset is 0 and the 16-bit
+  // view is always usable on the file path
+  const slow = Buffer.allocUnsafeSlow(64);
+  assert.strictEqual(slow.byteOffset, 0);
+
+  const text = 'hello\nrhythm\nworld\n\nAEIOU';
+  const bytes = Buffer.from(text, 'latin1');
+  const want = reference(bytes);
+
+  const base = Buffer.alloc(bytes.length + 1);
+  bytes.copy(base, 1, 0, bytes.length);
+  const odd = base.subarray(1, 1 + bytes.length);
+  assert.strictEqual(odd.byteOffset % 2, 1);
+  assert.deepStrictEqual(count(odd), want);
+
+  // same bytes at an even offset agree with the fallback
+  const evenBase = Buffer.alloc(bytes.length + 2);
+  bytes.copy(evenBase, 2, 0, bytes.length);
+  const even = evenBase.subarray(2, 2 + bytes.length);
+  assert.strictEqual(even.byteOffset % 2, 0);
+  assert.deepStrictEqual(count(even), want);
+});
+
+test('empty input file writes 0 and 0', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vowel-zero-'));
+  const inFile = path.join(tmp, 'empty.in');
+  const outFile = path.join(tmp, 'empty.out');
+  fs.writeFileSync(inFile, '');
+
+  const savedArgv = process.argv.slice();
+  try {
+    process.argv[2] = inFile;
+    process.argv[3] = outFile;
+    assert.strictEqual(main(), 0);
+  } finally {
+    process.argv = savedArgv;
+  }
+  assert.strictEqual(fs.readFileSync(outFile, 'utf8'), '0\n0\n');
+});

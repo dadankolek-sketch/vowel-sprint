@@ -18,108 +18,84 @@ VOWEL[85] = 1;  // U
 
 const LF = 10;
 
-// paired lookups: one 16-bit word carries two adjacent bytes, so the hot loop
-// runs len/2 times instead of len times. Paid for once, at module load.
+// One 64 KiB table, not two: VOWEL_PAIR[word] is the vowel count (0, 1 or 2) of
+// the two bytes packed into that 16-bit word. A second 64 KiB table does not fit
+// in L1, so each extra table read costs more than the branch it would save.
 const VOWEL_PAIR: Uint8Array = new Uint8Array(65536);
-const HAS_LF: Uint8Array = new Uint8Array(65536);
 
-// A 65536-entry scalar loop is not cheap at module scope (~5 ms measured): it
-// runs before V8 has tiered anything up. So each of the 256 rows of both tables
-// is prepared as a row template instead, and the fill is 256 native copies.
-// ROW_PLAIN/ROW_VOWEL are [lo] and [lo]+1, i.e. high byte not a vowel / a vowel.
-const ROW_PLAIN: Uint8Array = new Uint8Array(256);
-const ROW_VOWEL: Uint8Array = new Uint8Array(256);
-const ROW_LF: Uint8Array = new Uint8Array(256);      // low byte is the LF
-const ROW_ALL_LF: Uint8Array = new Uint8Array(256).fill(1); // high byte is the LF
+// The ten vowel bytes, in the same order the VOWEL table was filled.
+const VOWEL_BYTES: number[] = [97, 101, 105, 111, 117, 65, 69, 73, 79, 85];
 
-for (let lo = 0; lo < 256; lo++) {
-  ROW_PLAIN[lo] = VOWEL[lo];
-  ROW_VOWEL[lo] = VOWEL[lo] + 1;
-  ROW_LF[lo] = lo === LF ? 1 : 0;
+// Sparse build: 10 row fills plus 2560 increments instead of 65536 stores. An
+// entry is [high byte is a vowel] + [low byte is a vowel], which is exactly what
+// the dense double loop writes, so the two builds are byte-for-byte identical.
+for (let i = 0; i < 10; i++) {
+  const v = VOWEL_BYTES[i];
+  // every pair whose high byte is v: 256 entries, one native fill each
+  VOWEL_PAIR.fill(1, v << 8, (v + 1) << 8);
+}
+for (let i = 0; i < 10; i++) {
+  const v = VOWEL_BYTES[i];
+  // every pair whose low byte is v: add the low byte's own vowel to the row
+  for (let hi = 0; hi < 256; hi++) VOWEL_PAIR[(hi << 8) | v] += 1;
 }
 
-for (let hi = 0; hi < 256; hi++) {
-  const base = hi << 8;
-  VOWEL_PAIR.set(VOWEL[hi] === 1 ? ROW_VOWEL : ROW_PLAIN, base);
-  HAS_LF.set(hi === LF ? ROW_ALL_LF : ROW_LF, base);
-}
-
-// one pass over the bytes: no decoding, no regex, no line splitting
 function countText(buf: any): number[] {
-  const table = VOWEL;
   const len = buf.length;
   let vowels = 0;
-  let noVowelLines = 0;
-  let hasVowel = 0;
 
-  if (buf.byteOffset % 2 !== 0) {
-    // unaligned buffer: the 16-bit view is unusable, walk the bytes instead
-    let i = 0;
-    while (i < len) {
-      const b = buf[i];
-      const v = table[b];
-      vowels += v;
-      hasVowel |= v;
-      if (b === LF) {
-        if (hasVowel === 0) noVowelLines++;
-        hasVowel = 0;
-      }
-      i++;
-    }
-  } else {
+  // Pass A: total vowels, no branch per pair. Two words per iteration halve the
+  // loop overhead; nothing about line structure is tracked here.
+  if (len >= 2 && (buf.byteOffset & 1) === 0) {
     const words = new Uint16Array(buf.buffer, buf.byteOffset, len >> 1);
     const n = words.length;
     let k = 0;
 
-    while (k < n) {
-      const w = words[k];
-      const t = VOWEL_PAIR[w];
-
-      if (HAS_LF[w] === 0) {
-        // neither byte ends a line: the pair is just a vowel count
-        vowels += t;
-        hasVowel |= t;
-      } else {
-        // an LF lives in this word, so the two bytes must be visited in file
-        // order: the line state has to reset between them
-        const i = k << 1;
-
-        let b = buf[i];
-        let v = table[b];
-        vowels += v;
-        hasVowel |= v;
-        if (b === LF) {
-          if (hasVowel === 0) noVowelLines++;
-          hasVowel = 0;
-        }
-
-        b = buf[i + 1];
-        v = table[b];
-        vowels += v;
-        hasVowel |= v;
-        if (b === LF) {
-          if (hasVowel === 0) noVowelLines++;
-          hasVowel = 0;
-        }
-      }
-      k++;
+    while (k + 1 < n) {
+      vowels += VOWEL_PAIR[words[k]] + VOWEL_PAIR[words[k + 1]];
+      k += 2;
     }
+    if (k < n) vowels += VOWEL_PAIR[words[k]];
 
-    // odd length: the last byte has no partner
-    if ((len & 1) === 1) {
-      const b = buf[len - 1];
-      const v = table[b];
-      vowels += v;
-      hasVowel |= v;
-      if (b === LF) {
-        if (hasVowel === 0) noVowelLines++;
-        hasVowel = 0;
-      }
-    }
+    // odd length: the final byte has no partner word
+    if ((len & 1) === 1) vowels += VOWEL[buf[len - 1]];
+  } else {
+    // odd byteOffset (or too short for a 16-bit view): walk the bytes instead
+    for (let i = 0; i < len; i++) vowels += VOWEL[buf[i]];
   }
 
-  // a final line with no trailing LF must still be closed
-  if (len > 0 && buf[len - 1] !== LF && hasVowel === 0) noVowelLines++;
+  // Pass B: lines holding no vowel, walked with the native scanner. Only the
+  // bytes of each line are touched, and the scan stops at the first vowel.
+  let noVowelLines = 0;
+  let pos = 0;
+
+  for (;;) {
+    const lf = buf.indexOf(LF, pos);
+    if (lf < 0) break;
+
+    let clean = 1;
+    for (let i = pos; i < lf; i++) {
+      if (VOWEL[buf[i]] === 1) {
+        clean = 0;
+        break;
+      }
+    }
+    noVowelLines += clean;
+    pos = lf + 1;
+  }
+
+  // a final line with no LF after it is still a line; a buffer ending in LF
+  // leaves pos === len and adds nothing
+  if (pos < len) {
+    let clean = 1;
+    for (let i = pos; i < len; i++) {
+      if (VOWEL[buf[i]] === 1) {
+        clean = 0;
+        break;
+      }
+    }
+    noVowelLines += clean;
+  }
 
   return [vowels, noVowelLines];
 }
@@ -179,10 +155,31 @@ function main(): number {
     outFile = path.join(outDir, path.parse(found).name + '.out');
   }
 
+  // Read into an unpooled buffer: Buffer.allocUnsafeSlow has byteOffset 0, so
+  // the 16-bit view in countText is always aligned. A pooled buffer can sit at
+  // an odd offset and force the byte fallback for every byte of the file.
   let buf: any;
+  let fd = -1;
   try {
-    buf = fs.readFileSync(inFile);
+    fd = fs.openSync(inFile, 'r');
+    const size = fs.fstatSync(fd).size;
+    buf = Buffer.allocUnsafeSlow(size);
+    let off = 0;
+    while (off < size) {
+      const n = fs.readSync(fd, buf, off, size - off, off);
+      if (n === 0) break; // file shrank under us: stop rather than spin
+      off += n;
+    }
+    fs.closeSync(fd);
+    fd = -1;
   } catch (e) {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch (e2) {
+        // the error that brought us here is the one worth reporting
+      }
+    }
     process.stderr.write('vowel-sprint: cannot read ' + inFile + '\n');
     return 1;
   }
