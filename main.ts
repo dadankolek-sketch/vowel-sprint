@@ -18,6 +18,32 @@ VOWEL[85] = 1;  // U
 
 const LF = 10;
 
+// paired lookups: one 16-bit word carries two adjacent bytes, so the hot loop
+// runs len/2 times instead of len times. Paid for once, at module load.
+const VOWEL_PAIR: Uint8Array = new Uint8Array(65536);
+const HAS_LF: Uint8Array = new Uint8Array(65536);
+
+// A 65536-entry scalar loop is not cheap at module scope (~5 ms measured): it
+// runs before V8 has tiered anything up. So each of the 256 rows of both tables
+// is prepared as a row template instead, and the fill is 256 native copies.
+// ROW_PLAIN/ROW_VOWEL are [lo] and [lo]+1, i.e. high byte not a vowel / a vowel.
+const ROW_PLAIN: Uint8Array = new Uint8Array(256);
+const ROW_VOWEL: Uint8Array = new Uint8Array(256);
+const ROW_LF: Uint8Array = new Uint8Array(256);      // low byte is the LF
+const ROW_ALL_LF: Uint8Array = new Uint8Array(256).fill(1); // high byte is the LF
+
+for (let lo = 0; lo < 256; lo++) {
+  ROW_PLAIN[lo] = VOWEL[lo];
+  ROW_VOWEL[lo] = VOWEL[lo] + 1;
+  ROW_LF[lo] = lo === LF ? 1 : 0;
+}
+
+for (let hi = 0; hi < 256; hi++) {
+  const base = hi << 8;
+  VOWEL_PAIR.set(VOWEL[hi] === 1 ? ROW_VOWEL : ROW_PLAIN, base);
+  HAS_LF.set(hi === LF ? ROW_ALL_LF : ROW_LF, base);
+}
+
 // one pass over the bytes: no decoding, no regex, no line splitting
 function countText(buf: any): number[] {
   const table = VOWEL;
@@ -25,18 +51,71 @@ function countText(buf: any): number[] {
   let vowels = 0;
   let noVowelLines = 0;
   let hasVowel = 0;
-  let i = 0;
 
-  while (i < len) {
-    const b = buf[i];
-    const v = table[b];
-    vowels += v;
-    hasVowel |= v;
-    if (b === LF) {
-      if (hasVowel === 0) noVowelLines++;
-      hasVowel = 0;
+  if (buf.byteOffset % 2 !== 0) {
+    // unaligned buffer: the 16-bit view is unusable, walk the bytes instead
+    let i = 0;
+    while (i < len) {
+      const b = buf[i];
+      const v = table[b];
+      vowels += v;
+      hasVowel |= v;
+      if (b === LF) {
+        if (hasVowel === 0) noVowelLines++;
+        hasVowel = 0;
+      }
+      i++;
     }
-    i++;
+  } else {
+    const words = new Uint16Array(buf.buffer, buf.byteOffset, len >> 1);
+    const n = words.length;
+    let k = 0;
+
+    while (k < n) {
+      const w = words[k];
+      const t = VOWEL_PAIR[w];
+
+      if (HAS_LF[w] === 0) {
+        // neither byte ends a line: the pair is just a vowel count
+        vowels += t;
+        hasVowel |= t;
+      } else {
+        // an LF lives in this word, so the two bytes must be visited in file
+        // order: the line state has to reset between them
+        const i = k << 1;
+
+        let b = buf[i];
+        let v = table[b];
+        vowels += v;
+        hasVowel |= v;
+        if (b === LF) {
+          if (hasVowel === 0) noVowelLines++;
+          hasVowel = 0;
+        }
+
+        b = buf[i + 1];
+        v = table[b];
+        vowels += v;
+        hasVowel |= v;
+        if (b === LF) {
+          if (hasVowel === 0) noVowelLines++;
+          hasVowel = 0;
+        }
+      }
+      k++;
+    }
+
+    // odd length: the last byte has no partner
+    if ((len & 1) === 1) {
+      const b = buf[len - 1];
+      const v = table[b];
+      vowels += v;
+      hasVowel |= v;
+      if (b === LF) {
+        if (hasVowel === 0) noVowelLines++;
+        hasVowel = 0;
+      }
+    }
   }
 
   // a final line with no trailing LF must still be closed

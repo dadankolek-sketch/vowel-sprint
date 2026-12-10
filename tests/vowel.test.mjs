@@ -206,3 +206,92 @@ test('missing input file exits non-zero with a stderr message', () => {
   }
   assert.match(errText, /no input file/i);
 });
+
+test('16-bit path and byte path agree on odd-length buffers with LFs at even and odd offsets', () => {
+  // the two code paths are selected by alignment of the backing store:
+  // a fresh Buffer.alloc starts at byteOffset 0 (16-bit path), a subarray(1)
+  // view sits at byteOffset 1 (byte fallback). Same bytes, both paths run.
+  function bothPaths(bytes) {
+    const aligned = Buffer.alloc(bytes.length);
+    bytes.copy(aligned);
+    assert.strictEqual(aligned.byteOffset % 2, 0, 'aligned copy must hit the 16-bit path');
+
+    const base = Buffer.alloc(bytes.length + 1);
+    bytes.copy(base, 1, 0, bytes.length);
+    const unaligned = base.subarray(1, 1 + bytes.length);
+    assert.strictEqual(unaligned.byteOffset % 2, 1, 'subarray(1) must hit the byte path');
+    assert.strictEqual(unaligned.length, bytes.length);
+
+    return [count(aligned), count(unaligned), reference(bytes)];
+  }
+
+  // hand-built odd-length fixture: LFs land on 2, 4, 7, 9, 13, 15
+  const bytes = Buffer.from('ab\nc\nde\nf\nghi\nj\nk', 'latin1');
+  assert.strictEqual(bytes.length, 17);
+  const lfOffsets = [];
+  for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10) lfOffsets.push(i);
+  assert.ok(lfOffsets.some((o) => o % 2 === 0), 'needs an LF at an even offset');
+  assert.ok(lfOffsets.some((o) => o % 2 === 1), 'needs an LF at an odd offset');
+
+  const [fast, slow, want] = bothPaths(bytes);
+  assert.deepStrictEqual(fast, slow);
+  assert.deepStrictEqual(fast, want);
+
+  // and the degenerate lengths either side of the pair boundary
+  for (const text of ['', 'a', '\n', 'e\n', '\nx', 'uu', 'xx\ny']) {
+    const b = Buffer.from(text, 'latin1');
+    const [f, s, w] = bothPaths(b);
+    assert.deepStrictEqual(f, s, 'paths disagree on ' + JSON.stringify(text));
+    if (b.length > 0) {
+      // the reference splits '' into one empty line, so it only applies non-empty
+      assert.deepStrictEqual(f, w, 'fast path disagrees with reference on ' + JSON.stringify(text));
+    } else {
+      assert.deepStrictEqual(f, [0, 0], 'empty buffer must yield no lines');
+    }
+  }
+
+  // seeded odd-length buffers, LFs forced onto both parities
+  let seed = 0x51ed77;
+  for (let round = 0; round < 64; round++) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    let size = 1 + ((seed >>> 3) % 997);
+    if (size % 2 === 0) size++;                    // odd length on purpose
+    const b = Buffer.allocUnsafe(size);
+    for (let i = 0; i < size; i++) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      b[i] = seed % 5 === 0 ? 10 : 0x20 + (seed % 95);
+    }
+    b[0] = 10;                                     // LF at an even offset
+    b[1 % size] = 10;                              // LF at an odd offset (size >= 3)
+    const [f, s, w] = bothPaths(b);
+    assert.deepStrictEqual(f, s, 'paths disagree on odd buffer of length ' + size);
+    assert.deepStrictEqual(f, w, 'fast path disagrees with reference on length ' + size);
+  }
+
+  // exhaustive: every one of the 65536 byte pairs, through both paths, against
+  // the reference. This pins the whole pair table, not just sampled entries.
+  const pairBuf = Buffer.alloc(2);        // byteOffset 0 -> 16-bit path
+  const wideBuf = Buffer.alloc(3);
+  const view = wideBuf.subarray(1, 3);    // byteOffset 1 -> byte path
+  assert.strictEqual(view.byteOffset % 2, 1);
+  for (let x = 0; x < 256; x++) {
+    for (let y = 0; y < 256; y++) {
+      pairBuf[0] = x;
+      pairBuf[1] = y;
+      wideBuf[1] = x;
+      wideBuf[2] = y;
+      const fast2 = count(pairBuf);
+      const slow2 = count(view);
+      const want2 = reference(Buffer.from([x, y]));
+      if (
+        fast2[0] !== slow2[0] || fast2[1] !== slow2[1] ||
+        fast2[0] !== want2[0] || fast2[1] !== want2[1]
+      ) {
+        assert.fail(
+          'pair ' + x + ',' + y + ': 16-bit ' + JSON.stringify(fast2) +
+          ', byte ' + JSON.stringify(slow2) + ', reference ' + JSON.stringify(want2)
+        );
+      }
+    }
+  }
+});
